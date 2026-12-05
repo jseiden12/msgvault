@@ -511,6 +511,20 @@ func (imp *Importer) BackfillMedia(ctx context.Context, opts ImportOptions) (*Im
 	if err != nil {
 		return nil, err
 	}
+	markerReason, alreadyMarked, err := imp.store.GetArchiveMarker(ctx, store.BeeperReanchorMarkerKey(src.ID))
+	if err != nil {
+		return sum, err
+	}
+	if alreadyMarked {
+		verifyErr := imp.verifyAnchorsReadOnly(ctx, src.ID, opts.AccountID, state)
+		if errors.Is(verifyErr, ErrNeedsReanchor) {
+			sum.ReanchorRequired = true
+			return sum, &ReanchorPausedError{AccountID: opts.AccountID, Reason: markerReason, Err: verifyErr}
+		}
+		if verifyErr != nil {
+			return sum, verifyErr
+		}
+	}
 	syncID, err := imp.store.StartSync(src.ID, "beeper_media")
 	if err != nil {
 		return nil, err
@@ -548,8 +562,9 @@ func (imp *Importer) BackfillMedia(ctx context.Context, opts ImportOptions) (*Im
 		// Preserve the established guard-refresh behavior for ordinary media
 		// runs. Only a pass whose remaining work was entirely excluded by the
 		// current policy can safely remain local.
-		if err = imp.verifyAnchors(ctx, syncID, src.ID, state); err != nil {
+		if err = imp.verifyAnchors(ctx, syncID, src.ID, opts.AccountID, state); err != nil {
 			if errors.Is(err, ErrNeedsReanchor) {
+				sum.ReanchorRequired = true
 				err = imp.recordReanchorRequired(ctx, opts, src.ID, err)
 			}
 			return sum, err

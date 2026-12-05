@@ -277,6 +277,37 @@ func (imp *Importer) Import(ctx context.Context, opts ImportOptions) (sum *Impor
 		return sum, nil
 	}
 
+	// If a prior sync already marked this source as needing re-anchor, avoid
+	// repeating failing sync runs. Scheduled runs pause immediately without
+	// probing Beeper; manual runs do a lightweight read-only check so a
+	// restored installation can resume, while a still-reassigned installation
+	// reports a paused re-anchor state without creating another failed run.
+	markerReason, alreadyMarked, err := imp.store.GetArchiveMarker(ctx, store.BeeperReanchorMarkerKey(src.ID))
+	if err != nil {
+		return sum, err
+	}
+	if alreadyMarked {
+		if opts.Scheduled {
+			sum.ReanchorRequired = true
+			return sum, &ReanchorPausedError{AccountID: opts.AccountID, Reason: markerReason}
+		}
+		requestCtx, cancel := opts.requestContext(ctx)
+		verifyErr := imp.verifyAnchorsReadOnly(requestCtx, src.ID, opts.AccountID, state)
+		cancel()
+		if errors.Is(verifyErr, ErrNeedsReanchor) {
+			sum.ReanchorRequired = true
+			return sum, &ReanchorPausedError{AccountID: opts.AccountID, Reason: markerReason, Err: verifyErr}
+		}
+		verifyErr = opts.budgetError(ctx, verifyErr)
+		if errors.Is(verifyErr, errBeeperBudgetExpired) {
+			sum.Stopped = true
+			return sum, nil
+		}
+		if verifyErr != nil {
+			return sum, verifyErr
+		}
+	}
+
 	// Capture route proof once per selected account. Older Desktop versions or
 	// a failed or slow account read still archive messages, with unresolved
 	// route proof.
@@ -378,9 +409,10 @@ func (imp *Importer) Import(ctx context.Context, opts ImportOptions) (sum *Impor
 	}
 	if !sum.Stopped {
 		requestCtx, cancel := opts.requestContext(ctx)
-		verifyErr := imp.verifyAnchors(requestCtx, syncID, src.ID, state)
+		verifyErr := imp.verifyAnchors(requestCtx, syncID, src.ID, opts.AccountID, state)
 		cancel()
 		if errors.Is(verifyErr, ErrNeedsReanchor) {
+			sum.ReanchorRequired = true
 			err = imp.recordReanchorRequired(ctx, opts, src.ID, verifyErr)
 		} else {
 			err = opts.budgetError(ctx, verifyErr)
@@ -1227,7 +1259,7 @@ func (imp *Importer) recordReanchorRequired(ctx context.Context, opts ImportOpti
 	markerErr := imp.store.SetArchiveMarker(
 		markerCtx,
 		store.BeeperReanchorMarkerKey(sourceID),
-		"Beeper message IDs may have been reassigned; manual verification is required.",
+		fmt.Sprintf("Beeper message IDs may have been reassigned; %s.", reanchorGuidance(opts.AccountID)),
 	)
 	return errors.Join(verifyErr, markerErr)
 }
@@ -1622,6 +1654,15 @@ func (imp *Importer) incrementalChat(ctx context.Context, cc *chatScope, sum *Im
 // rewrite the whole window on every run. Changes older than the window are
 // only repaired by --full runs (documented limitation).
 func (imp *Importer) reconcileChat(ctx context.Context, cc *chatScope, cutoff time.Time, sum *ImportSummary) error {
+	if cc.cs.ReconcileAfter != "" {
+		if floor := parseReconcileAfter(cc.cs.ReconcileAfter); !floor.IsZero() {
+			if floor.After(cutoff) {
+				cutoff = floor
+			} else {
+				cc.cs.ReconcileAfter = ""
+			}
+		}
+	}
 	cc.cs.pruneUnfinished(cutoff)
 	cursor, direction := "", ""
 	for range maxReconcilePages {
@@ -2151,6 +2192,16 @@ func parseWatermark(s string) time.Time {
 		return time.Time{}
 	}
 	return t
+}
+
+func parseReconcileAfter(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t
+	}
+	return parseWatermark(s)
 }
 
 // formatWatermark renders a fixed-width UTC RFC3339 string so watermarks are

@@ -264,7 +264,10 @@ type ImportSummary struct {
 	Duration time.Duration
 	// Stopped reports that ShouldStop ended the run before every chat was
 	// visited; the remaining work resumes on the next run.
-	Stopped           bool
+	Stopped bool
+	// ReanchorRequired reports that the source is paused awaiting explicit
+	// re-anchor recovery and no sync work was retried.
+	ReanchorRequired  bool
 	SourceID          int64
 	ChatsProcessed    int64
 	MessagesProcessed int64
