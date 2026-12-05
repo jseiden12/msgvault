@@ -1081,30 +1081,42 @@ func blobToFloat32(b []byte, dim int) ([]float32, error) {
 func (b *Backend) LoadVector(ctx context.Context, messageID int64) ([]float32, error) {
 	active, err := b.ActiveGeneration(ctx)
 	if err != nil {
-		return nil, err
+		return nil, normalizeContextErr(ctx, err)
 	}
-	// Return the chunk_index=0 vector — the head of the message,
-	// which always exists for any embedded message regardless of how
-	// many additional chunks it has. find_similar callers (the only
-	// consumer of LoadVector today) want one representative vector;
-	// they treat embeddings as message-level. vecTable name derives
-	// from VectorTableName(active.Dimension) where dimension is sourced
-	// from index_generations; safe to interpolate.
-	q := fmt.Sprintf(`
-		SELECT v.embedding
-		  FROM %s v
-		  JOIN embeddings e ON e.embedding_id = v.embedding_id
-		 WHERE v.generation_id = ?
-		   AND e.message_id = ?
-		   AND e.chunk_index = 0`,
-		VectorTableName(active.Dimension))
-	var blob []byte
-	err = b.db.QueryRowContext(ctx, q, int64(active.ID), messageID).Scan(&blob)
+	// Resolve embedding_id via the covering UNIQUE index on
+	// (generation_id, message_id, chunk_index) first, then point-lookup the
+	// blob in vec0 by (generation_id, embedding_id). Joining without
+	// e.generation_id forced SQLite to probe idx_embeddings_msg across all
+	// generations and chunks.
+	var embeddingID int64
+	err = b.db.QueryRowContext(ctx,
+		`SELECT embedding_id
+		   FROM embeddings
+		  WHERE generation_id = ?
+		    AND message_id = ?
+		    AND chunk_index = 0`,
+		int64(active.ID), messageID).Scan(&embeddingID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("no embedding for message %d in generation %d", messageID, active.ID)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("load vector for message %d: %w", messageID, err)
+		return nil, normalizeContextErr(ctx, fmt.Errorf("load vector metadata for message %d: %w", messageID, err))
+	}
+	// vecTable name derives from VectorTableName(active.Dimension) where
+	// dimension is sourced from index_generations; safe to interpolate.
+	q := fmt.Sprintf(`
+		SELECT embedding
+		  FROM %s
+		 WHERE generation_id = ?
+		   AND embedding_id = ?`,
+		VectorTableName(active.Dimension))
+	var blob []byte
+	err = b.db.QueryRowContext(ctx, q, int64(active.ID), embeddingID).Scan(&blob)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("no embedding for message %d in generation %d", messageID, active.ID)
+	}
+	if err != nil {
+		return nil, normalizeContextErr(ctx, fmt.Errorf("load vector for message %d: %w", messageID, err))
 	}
 	return blobToFloat32(blob, active.Dimension)
 }
@@ -1138,6 +1150,21 @@ func (b *Backend) Search(ctx context.Context, gen vector.GenerationID, queryVec 
 	return hits, err
 }
 
+// maxVec0KNN is sqlite-vec's compiled upper bound on k in a vec0 MATCH query.
+const maxVec0KNN = 4096
+
+// normalizeContextErr guarantees that SQLite interruptions triggered by ctx
+// cancellation or deadline expiration still unwrap to ctx.Err().
+func normalizeContextErr(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() == nil {
+		return err
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return errors.Join(ctx.Err(), err)
+}
+
 // searchExact runs the authoritative exhaustive sqlite-vec query against the
 // given generation. Hits are ordered by ascending distance and assigned
 // 1-based ranks.
@@ -1156,13 +1183,17 @@ func (b *Backend) searchExact(ctx context.Context, gen vector.GenerationID, quer
 		return nil, fmt.Errorf("%w: %d", vector.ErrUnknownGeneration, gen)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("lookup generation %d: %w", gen, err)
+		return nil, normalizeContextErr(ctx, fmt.Errorf("lookup generation %d: %w", gen, err))
 	}
 	if len(queryVec) != dim {
 		return nil, fmt.Errorf("%w: query has %d dims, gen has %d",
 			vector.ErrDimensionMismatch, len(queryVec), dim)
 	}
+	if k <= 0 {
+		return []vector.Hit{}, nil
+	}
 	vecTable := VectorTableName(dim)
+	queryBlob := float32SliceBlob(queryVec)
 
 	// Fast path: when no structured filter is set, run the ANN query
 	// unconstrained and post-filter deletions against the small hit
@@ -1190,7 +1221,7 @@ func (b *Backend) searchExact(ctx context.Context, gen vector.GenerationID, quer
 		if err := b.db.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM embeddings WHERE generation_id = ?`,
 			int64(gen)).Scan(&chunkCeiling); err != nil {
-			return nil, fmt.Errorf("lookup chunk count: %w", err)
+			return nil, normalizeContextErr(ctx, fmt.Errorf("lookup chunk count: %w", err))
 		}
 		if chunkCeiling == 0 {
 			return nil, nil
@@ -1214,10 +1245,16 @@ func (b *Backend) searchExact(ctx context.Context, gen vector.GenerationID, quer
 		// both worst-case allowances up front over-fetches every search.
 		fetch := max(k*deletedOverfetchFactor, k)
 		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if fetch > chunkCeiling {
 				fetch = chunkCeiling
 			}
-			hits, err := b.scanHits(ctx, q, int64(gen), float32SliceBlob(queryVec), fetch)
+			if fetch > maxVec0KNN {
+				return b.searchExactUnfilteredDirect(ctx, vecTable, gen, queryBlob, k)
+			}
+			hits, err := b.scanHits(ctx, q, int64(gen), queryBlob, fetch)
 			if err != nil {
 				return nil, err
 			}
@@ -1237,49 +1274,40 @@ func (b *Backend) searchExact(ctx context.Context, gen vector.GenerationID, quer
 				}
 				return filtered, nil
 			}
-			fetch *= 2
+			if fetch >= maxVec0KNN {
+				return b.searchExactUnfilteredDirect(ctx, vecTable, gen, queryBlob, k)
+			}
+			fetch = min(fetch*2, maxVec0KNN)
 		}
 	}
 
-	idClause, filterArgs, err := b.resolveFilter(ctx, filter)
+	filteredIDs, err := b.filteredMessageIDs(ctx, filter)
 	if err != nil {
-		return nil, err
+		return nil, normalizeContextErr(ctx, err)
 	}
-
-	// The filtered path's GROUP BY hides the same hazard as the
-	// empty-filter path: a few messages with many matching chunks
-	// could pack the top-k chunk pool and collapse below k distinct
-	// messages once grouped. Widen the chunk fetch with the same
-	// doubling loop, bounded by the actual chunk count in the
-	// generation so the loop always terminates.
-	var chunkCeiling int
-	if err := b.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM embeddings WHERE generation_id = ?`,
-		int64(gen)).Scan(&chunkCeiling); err != nil {
-		return nil, fmt.Errorf("lookup chunk count: %w", err)
-	}
-	if chunkCeiling == 0 {
+	if len(filteredIDs) == 0 {
 		return nil, nil
 	}
-
-	// Filtered-message ceiling: count distinct filtered messages
-	// that have at least one chunk in this generation. The widening
-	// loop below uses this as an early exit so a selective filter
-	// (few matching messages) doesn't drive the loop all the way to
-	// the generation-wide chunkCeiling: once len(hits) reaches the
-	// filtered-message count, every filtered message is in the
-	// result set with its best-distance chunk (further iterations
-	// only fetch chunks with worse distances, so neither the set of
-	// messages nor each message's MIN(distance) can change).
-	filteredMessageCeiling := chunkCeiling // empty-filter falls through to the fast path above; this clause runs only for non-empty filters
-	ceilingSQL := `SELECT COUNT(DISTINCT message_id) FROM embeddings e WHERE e.generation_id = ? ` + idClause
-	ceilingArgs := make([]any, 0, 1+len(filterArgs))
-	ceilingArgs = append(ceilingArgs, int64(gen))
-	ceilingArgs = append(ceilingArgs, filterArgs...)
-	if err := b.db.QueryRowContext(ctx, ceilingSQL, ceilingArgs...).Scan(&filteredMessageCeiling); err != nil {
-		return nil, fmt.Errorf("lookup filtered message count: %w", err)
+	idsBlob, err := json.Marshal(filteredIDs, json.Deterministic(true))
+	if err != nil {
+		return nil, fmt.Errorf("encode filter ids: %w", err)
 	}
-	if filteredMessageCeiling == 0 {
+	idsJSON := string(idsBlob)
+
+	// Count both filtered chunks and distinct filtered messages in one indexed
+	// pass on embeddings(generation_id, message_id). Pushing v.embedding_id IN
+	// (...) directly into vec0 restricts distance scoring and top-k selection
+	// to the filtered population instead of scanning globally and post-filtering.
+	var filteredChunkCeiling, filteredMessageCeiling int
+	if err := b.db.QueryRowContext(ctx,
+		`SELECT COUNT(*), COUNT(DISTINCT message_id)
+		   FROM embeddings e
+		  WHERE e.generation_id = ?
+		    AND e.message_id IN (SELECT value FROM json_each(?))`,
+		int64(gen), idsJSON).Scan(&filteredChunkCeiling, &filteredMessageCeiling); err != nil {
+		return nil, normalizeContextErr(ctx, fmt.Errorf("lookup filtered embedding counts: %w", err))
+	}
+	if filteredMessageCeiling == 0 || filteredChunkCeiling == 0 {
 		return nil, nil
 	}
 
@@ -1288,43 +1316,82 @@ func (b *Backend) searchExact(ctx context.Context, gen vector.GenerationID, quer
 		  FROM %s v
 		  JOIN embeddings e ON e.embedding_id = v.embedding_id
 		 WHERE v.generation_id = ?
+		   AND v.embedding_id IN (
+		        SELECT embedding_id FROM embeddings
+		         WHERE generation_id = ?
+		           AND message_id IN (SELECT value FROM json_each(?))
+		   )
 		   AND v.embedding MATCH ?
 		   AND k = ?
-		   %s
 		 GROUP BY e.message_id
 		 ORDER BY distance ASC
-	`, vecTable, idClause)
+	`, vecTable)
 
 	fetch := max(k*chunkOverfetchFactor, k)
 	for {
-		if fetch > chunkCeiling {
-			fetch = chunkCeiling
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		allArgs := make([]any, 0, 3+len(filterArgs))
-		allArgs = append(allArgs, int64(gen), float32SliceBlob(queryVec), fetch)
-		allArgs = append(allArgs, filterArgs...)
-
-		hits, err := b.scanHits(ctx, q, allArgs...)
+		if fetch > filteredChunkCeiling {
+			fetch = filteredChunkCeiling
+		}
+		if fetch > maxVec0KNN {
+			return b.searchExactFilteredDirect(ctx, vecTable, gen, queryBlob, k, idsJSON)
+		}
+		hits, err := b.scanHits(ctx, q, int64(gen), int64(gen), idsJSON, queryBlob, fetch)
 		if err != nil {
 			return nil, err
 		}
-		// Exit when either: we have k distinct messages (caller is
-		// satisfied), every filtered message has been found (no new
-		// messages will appear regardless of further iterations —
-		// see filteredMessageCeiling comment above), or we've
-		// scanned the entire generation. Without the middle
-		// condition, a selective filter that matches m < k messages
-		// would drive the loop all the way to chunkCeiling doing
-		// wasted ANN work; with it, the loop terminates as soon as
-		// the filtered universe has been fully resolved.
-		if len(hits) >= k || len(hits) >= filteredMessageCeiling || fetch >= chunkCeiling {
+		if len(hits) >= k || len(hits) >= filteredMessageCeiling || fetch >= filteredChunkCeiling {
 			if len(hits) > k {
 				hits = hits[:k]
 			}
 			return hits, nil
 		}
-		fetch *= 2
+		if fetch >= maxVec0KNN {
+			return b.searchExactFilteredDirect(ctx, vecTable, gen, queryBlob, k, idsJSON)
+		}
+		fetch = min(fetch*2, maxVec0KNN)
 	}
+}
+
+// searchExactFilteredDirect computes exact L2 distances over the filtered
+// embeddings without vec0's k<=4096 MATCH limit. Only reached when a caller
+// asks for k > 4096 or multi-chunk collapse exceeds 4096 matching chunks.
+func (b *Backend) searchExactFilteredDirect(
+	ctx context.Context, vecTable string, gen vector.GenerationID, queryBlob []byte, k int, idsJSON string,
+) ([]vector.Hit, error) {
+	q := fmt.Sprintf(`
+		SELECT e.message_id, MIN(vec_distance_L2(v.embedding, ?)) AS distance
+		  FROM embeddings e
+		  JOIN %s v ON v.embedding_id = e.embedding_id
+		 WHERE e.generation_id = ?
+		   AND v.generation_id = ?
+		   AND e.message_id IN (SELECT value FROM json_each(?))
+		 GROUP BY e.message_id
+		 ORDER BY distance ASC
+		 LIMIT ?`, vecTable)
+	return b.scanHits(ctx, q, queryBlob, int64(gen), int64(gen), idsJSON, k)
+}
+
+// searchExactUnfilteredDirect computes exact L2 distances across live messages
+// when an unfiltered search needs more than vec0's k<=4096 MATCH limit (e.g.,
+// dense soft-deletions at the top of the index or k > 4096).
+func (b *Backend) searchExactUnfilteredDirect(
+	ctx context.Context, vecTable string, gen vector.GenerationID, queryBlob []byte, k int,
+) ([]vector.Hit, error) {
+	liveIDs, err := b.filteredMessageIDs(ctx, vector.Filter{})
+	if err != nil {
+		return nil, normalizeContextErr(ctx, err)
+	}
+	if len(liveIDs) == 0 {
+		return nil, nil
+	}
+	idsBlob, err := json.Marshal(liveIDs, json.Deterministic(true))
+	if err != nil {
+		return nil, fmt.Errorf("encode live message ids: %w", err)
+	}
+	return b.searchExactFilteredDirect(ctx, vecTable, gen, queryBlob, k, string(idsBlob))
 }
 
 // chunkOverfetchFactor gives filtered vector queries room for duplicate chunks
@@ -1338,7 +1405,7 @@ const chunkOverfetchFactor = 4
 func (b *Backend) scanHits(ctx context.Context, query string, args ...any) ([]vector.Hit, error) {
 	rows, err := b.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("ann query: %w", err)
+		return nil, normalizeContextErr(ctx, fmt.Errorf("ann query: %w", err))
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -1347,7 +1414,7 @@ func (b *Backend) scanHits(ctx context.Context, query string, args ...any) ([]ve
 		var id int64
 		var dist float64
 		if err := rows.Scan(&id, &dist); err != nil {
-			return nil, fmt.Errorf("scan hit: %w", err)
+			return nil, normalizeContextErr(ctx, fmt.Errorf("scan hit: %w", err))
 		}
 		hits = append(hits, vector.Hit{
 			MessageID: id,
@@ -1356,42 +1423,9 @@ func (b *Backend) scanHits(ctx context.Context, query string, args ...any) ([]ve
 		})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate hits: %w", err)
+		return nil, normalizeContextErr(ctx, fmt.Errorf("iterate hits: %w", err))
 	}
 	return hits, nil
-}
-
-// resolveFilter returns a SQL fragment constraining the JOINed
-// embeddings.message_id to the set of messages that pass the structured
-// filter, along with the args to bind. For a populated filter this
-// also enforces the deletion check inline via filteredMessageIDs;
-// empty filters take the fast path in Search and post-filter deletions
-// on the smaller hit set instead of materializing the entire corpus ID
-// list here.
-//
-// The fragment uses json_each over a single JSON-encoded id list, so
-// the bind-parameter count is O(1) no matter how many messages match
-// — this keeps broad filters (one account, one common label, wide
-// date range) under SQLite's ~999-parameter practical cap.
-//
-// The fragment qualifies `message_id` with the `e.` alias from Search's
-// SELECT (`embeddings e JOIN vectors_vec_dN v ...`) so the column is
-// unambiguous: the vec0 table itself no longer carries `message_id`
-// post-chunking, but a stray reference here would have read as
-// "embeddings.message_id" by accident, masking the chunking change.
-func (b *Backend) resolveFilter(ctx context.Context, filter vector.Filter) (string, []any, error) {
-	ids, err := b.filteredMessageIDs(ctx, filter)
-	if err != nil {
-		return "", nil, err
-	}
-	if len(ids) == 0 {
-		return "AND e.message_id IN (SELECT NULL WHERE 0)", nil, nil
-	}
-	blob, err := json.Marshal(ids, json.Deterministic(true))
-	if err != nil {
-		return "", nil, fmt.Errorf("encode filter ids: %w", err)
-	}
-	return "AND e.message_id IN (SELECT value FROM json_each(?))", []any{string(blob)}, nil
 }
 
 // deletedOverfetchFactor is the starting multiplier applied to k on
@@ -2207,13 +2241,14 @@ func (b *Backend) ScoreMessageChunks(ctx context.Context, gen vector.GenerationI
 		SELECT e.chunk_index, e.chunk_char_start, e.chunk_char_end, e.source_basis, v.embedding
 		  FROM embeddings e
 		  JOIN %s v ON v.embedding_id = e.embedding_id
-		 WHERE v.generation_id = ?
+		 WHERE e.generation_id = ?
+		   AND v.generation_id = ?
 		   AND e.message_id = ?
 		 ORDER BY e.chunk_index ASC`, vecTable)
 
-	rows, err := b.db.QueryContext(ctx, q, int64(gen), messageID)
+	rows, err := b.db.QueryContext(ctx, q, int64(gen), int64(gen), messageID)
 	if err != nil {
-		return nil, fmt.Errorf("load message chunks: %w", err)
+		return nil, normalizeContextErr(ctx, fmt.Errorf("load message chunks: %w", err))
 	}
 	defer func() { _ = rows.Close() }()
 

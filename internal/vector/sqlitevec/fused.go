@@ -35,7 +35,7 @@ func (b *Backend) FusedSearch(ctx context.Context, req vector.FusedRequest) ([]v
 			ctx, req.Generation, req.QueryVec, req.KPerSignal+1, req.Filter,
 		)
 		if err != nil {
-			return nil, vector.SearchMetadata{}, err
+			return nil, searchMeta, normalizeContextErr(ctx, err)
 		}
 		metadata = searchMeta
 		if metadata.Accelerator == acceleratorKind || metadata.Accelerator == "exact-filter" {
@@ -50,7 +50,7 @@ func (b *Backend) FusedSearch(ctx context.Context, req vector.FusedRequest) ([]v
 			// the entire live-message population inside the fused SQL query.
 			vectorHits, err = b.searchExact(ctx, req.Generation, req.QueryVec, req.KPerSignal+1, req.Filter)
 			if err != nil {
-				return nil, vector.SearchMetadata{}, err
+				return nil, metadata, normalizeContextErr(ctx, err)
 			}
 			return b.fuseSignals(ctx, req, vectorHits, metadata)
 		}
@@ -59,7 +59,7 @@ func (b *Backend) FusedSearch(ctx context.Context, req vector.FusedRequest) ([]v
 	hits, saturated, err := b.fusedSearchExact(ctx, req, &omission)
 	metadata.PoolSaturated = saturated
 	metadata.CandidatePoolOmitted = omission.omitted
-	return hits, metadata, err
+	return hits, metadata, normalizeContextErr(ctx, err)
 }
 
 func (b *Backend) fuseSignals(
@@ -340,7 +340,7 @@ func (b *Backend) fusedSearchExact(ctx context.Context, req vector.FusedRequest,
 	//     this further when the initial multiplier under-shoots.
 	//   - K+1 probe: the trailing +1 (kPlus1) lets ann_used report
 	//     saturation when the pool runs full, identical to the BM25 side.
-	chunkK := kPlus1 * chunkOverfetchFactor
+	chunkK := min(kPlus1*chunkOverfetchFactor, maxVec0KNN)
 
 	// filterWhere is the WHERE clause shared by both the chunk-ceiling
 	// pre-query and the `filtered` CTE inside the fused query: this
@@ -727,10 +727,11 @@ SELECT message_id, rrf_score, bm25_score, vector_score,
 		if req.QueryVec == nil ||
 			annPoolSize >= kPlus1 ||
 			annPoolSize >= filteredMessageCeiling ||
-			chunkK >= chunkCeiling {
+			chunkK >= chunkCeiling ||
+			chunkK >= maxVec0KNN {
 			break
 		}
-		next := min(chunkK*2, chunkCeiling)
+		next := min(chunkK*2, chunkCeiling, maxVec0KNN)
 		if next == chunkK {
 			break
 		}
